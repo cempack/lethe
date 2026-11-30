@@ -23,7 +23,10 @@ the guest's memory or its controls can be opened by another program.
 import ctypes, fcntl, os, struct, subprocess, sys
 
 MFD_EXEC = 0x10                       # Linux 6.3+: this memory file may be executed
-SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+# Kernel ABI values, for Python builds made against headers that lack them (fcntl has them since 3.8).
+F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+SEALS = (getattr(fcntl, "F_SEAL_SEAL", 0x1) | getattr(fcntl, "F_SEAL_SHRINK", 0x2) | getattr(fcntl, "F_SEAL_GROW", 0x4)
+         | getattr(fcntl, "F_SEAL_WRITE", 0x8))
 # seccomp filter, x86-64: prctl(PR_SET_DUMPABLE, ...) returns success without doing anything.
 PIN = [(0x20, 0, 0, 4), (0x15, 0, 5, 0xc000003e),      # other architecture: allow
        (0x20, 0, 0, 0), (0x15, 0, 3, 157),             # not prctl: allow
@@ -51,7 +54,7 @@ def copy(source, name, group=None, mode=0o111):
         if group is not None:
             os.fchown(fd, -1, group)
         os.fchmod(fd, mode)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
+        fcntl.fcntl(fd, F_ADD_SEALS, SEALS)
     except OSError:
         os.close(fd)
         raise
