@@ -40,6 +40,7 @@ class Window(Gtk.ApplicationWindow):
         self.serial, self.pointer, self.threat, self.latest = 0, None, None, None
         self.columns, self.vm_size, self.vm_size_at, self.vm_asked, self.vm_retries = [], None, 0, 0, 3
         self.pending, self.ticks = None, 0
+        self.worker, self.cancelled = None, threading.Event()   # the thread running a session, and its stop flag
         self.meter = Meter("display")
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=220)
         self.stack.set_size_request(*SIZE)
@@ -441,7 +442,9 @@ class Window(Gtk.ApplicationWindow):
         self.vm_size = self._fit(width * scale, (height - bar) * scale)
         self.vm_asked = 0
         cfg = {**self.cfg, "width": self.vm_size[0], "height": self.vm_size[1], "scale": scale}
-        threading.Thread(target=self._run, args=(cfg, outdated), daemon=True).start()
+        self.cancelled.clear()
+        self.worker = threading.Thread(target=self._run, args=(cfg, outdated), daemon=True)
+        self.worker.start()
 
     def _cancel(self):
         if self.pending is not None:
@@ -472,15 +475,25 @@ class Window(Gtk.ApplicationWindow):
 
     def _run(self, cfg, outdated):
         """The whole life of one session, on a worker thread."""
-        error, wiped = None, 0
+        error, wiped, cancelled = None, 0, None
+
+        def progress(_text, f):
+            if self.cancelled.is_set():                    # Cancel, or Lethe closing, during the download
+                raise core.Cancelled("You cancelled the launch")
+            ui(self.step, "update", f"{f:.0%}" if f else "")
+
         try:
             if outdated:
                 try:
-                    core.update(lambda _text, f: ui(self.step, "update", f"{f:.0%}" if f else ""))
+                    core.update(progress)
+                except core.Cancelled:
+                    raise
                 except core.LetheError:
                     if not core.current_iso():
                         raise                              # offline with an older image: carry on with it
             self.session = core.Session(cfg, stage=lambda name: ui(self.step, name))
+            if self.cancelled.is_set():                    # set before destroy_session could see the session
+                self.session.destroy("You cancelled the launch")
             vpn = self.session.start()
             self.control = rfb.Control(self.session.qmp)
             self.screen = self._open_screen()
@@ -502,6 +515,8 @@ class Window(Gtk.ApplicationWindow):
             else:
                 ui(self._go_live, vpn, False, None)
             self.session.vm.wait()
+        except core.Cancelled as e:                        # called off before Tails was up: not a failure
+            cancelled = str(e)
         except core.LetheError as e:
             error = str(e)
         except Exception as e:                             # never leave a half-built session behind
@@ -515,7 +530,7 @@ class Window(Gtk.ApplicationWindow):
             session, started = self.session, self.session and self.session.started
             if session:
                 wiped = session.finish(lambda f: ui(self.wipe_bar.set_fraction, f))
-            why = error or self.threat or (session and session.why)
+            why = error or self.threat or (session and session.why) or cancelled
             self.session = self.screen = self.control = self.watch = None
             self.clip_ready, self.shared = False, None
             ui(self._ended, why, wiped, time.time() - started if started else 0, bool(error), bool(self.threat))
@@ -793,6 +808,7 @@ class Window(Gtk.ApplicationWindow):
         return True
 
     def destroy_session(self, why):
+        self.cancelled.set()                  # before the session exists (the download), this is what stops it
         if self.session:
             self.session.destroy(why)
 
@@ -850,10 +866,11 @@ class Window(Gtk.ApplicationWindow):
         self.end_button.set_visible(True)
 
     def _closing(self, *_):
-        if self.session:                      # leaving Lethe ends the session
-            self.session.destroy("You closed Lethe")
+        busy = lambda: self.session or (self.worker and self.worker.is_alive())
+        if busy():                            # leaving Lethe ends the session, or the launch under way
+            self.destroy_session("You closed Lethe")
             deadline = time.time() + 8
-            while self.session and time.time() < deadline:
+            while busy() and time.time() < deadline:
                 GLib.MainContext.default().iteration(False)
                 time.sleep(0.02)
         self.viewer.destroy()

@@ -45,6 +45,10 @@ class LetheError(Exception):
     pass
 
 
+class Cancelled(LetheError):
+    """The launch was called off (by you, or by a tripwire) before the session was up."""
+
+
 def read(path, default=""):
     try:
         with open(path) as f:
@@ -145,10 +149,15 @@ def update(progress=lambda text, fraction: None):
             return version
         if not os.path.isfile(iso):
             dl = subprocess.Popen([*CURL, "-sS", "-C", "-", "-o", part, url])
-            while dl.poll() is None:
-                have = os.path.getsize(part) if os.path.exists(part) else 0
-                progress(f"Downloading Tails {version}", have / size if size else None)
-                time.sleep(0.3)
+            try:
+                while dl.poll() is None:
+                    have = os.path.getsize(part) if os.path.exists(part) else 0
+                    progress(f"Downloading Tails {version}", have / size if size else None)
+                    time.sleep(0.3)
+            finally:                                    # `progress` may raise (a cancelled launch): curl goes too
+                if dl.poll() is None:
+                    dl.kill()
+                    dl.wait()
             if dl.returncode != 0 and not (os.path.exists(part) and os.path.getsize(part) == size):
                 raise LetheError("Download failed. Check your connection and try again.")
             progress("Checking the download fingerprint", None)
@@ -401,7 +410,7 @@ class Session:
         if not (locked or cgroup_noswap()) and disk_swap():
             raise LetheError("Guest memory could leak into the on-disk swap; refusing to start.")
 
-        self.stage("integrity")
+        self._step("integrity")
         self.image = self._hold(iso)
         if not signed_by_tails(self.image, iso + ".sig", os.path.join(DATA, "tails-signing.key")):
             raise LetheError("The Tails image on disk was modified after it was verified. Download it again.")
@@ -416,7 +425,7 @@ class Session:
             raise LetheError(f"The image on disk was Tails {inside}, under the name of Tails {named}. "
                              "It has been discarded: start again to fetch the current release.")
 
-        self.stage("sandbox")
+        self._step("sandbox")
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))   # a crash must never write guest RAM to disk
         shutil.rmtree(RT, ignore_errors=True)
         os.makedirs(RT, mode=0o700)
@@ -495,11 +504,11 @@ class Session:
                        "-device", "ide-cd,drive=clip,bus=ide.2,id=clipdisc"]
             self.clipboard = True
 
-        self.stage("network")
+        self._step("network")
         net, vpn = self._network()
         os.set_inheritable(net.fileno(), True)
 
-        self.stage("boot")
+        self._step("boot")
         self.qmp, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         sealed = self._seal(qemu_bin, aa, nested, bwrap)
         qemu = [sealed.qemu if sealed else qemu_bin, "-name", "vm,process=lethe-qemu",
@@ -561,6 +570,9 @@ class Session:
             theirs.close()
             for fd in spare:
                 os.close(fd)
+        if self.why:                                            # called off while the VM was being launched
+            self.vm.kill()
+            raise Cancelled(self.why)
         self.started = time.time()
         with open(os.path.join(RT, "pid"), "w") as f:
             f.write(" ".join([str(self.vm.pid), *born(self.vm.pid)]))
@@ -574,9 +586,17 @@ class Session:
                     return vpn
                 self.vm.wait(5)
             if self.vm.poll() is not None:
+                if self.why:
+                    raise Cancelled(self.why)
                 err = self.vm.stderr.read().decode(errors="replace").strip().splitlines()
                 raise LetheError("The virtual machine failed to start" + (f": {err[-1]}" if err else "."))
         raise LetheError("The virtual machine did not come up in time.")
+
+    def _step(self, name):
+        """Move on to the next stage of the launch, unless it was called off meanwhile (see destroy)."""
+        if self.why:
+            raise Cancelled(self.why)
+        self.stage(name)
 
     def _hold(self, iso):
         """Open the Tails image and keep it as it is for the whole session. The file is the user's, so
@@ -707,6 +727,7 @@ class Session:
         return self.vm is not None and self.vm.poll() is None
 
     def destroy(self, why=None):
+        """End the VM now. Before it exists, this calls the launch off: start() stops at its next step."""
         self.why = self.why or why
         if self.alive():
             self.vm.kill()
