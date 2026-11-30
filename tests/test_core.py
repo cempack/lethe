@@ -27,7 +27,8 @@ class Settings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "settings.json")
             with open(path, "w") as f:
-                json.dump({"ram_mb": 8192, "cpus": "4; rm -rf /", "vpn": True, "extra": 1, "sentinel": 0}, f)
+                json.dump({"ram_mb": 8192, "cpus": "4; rm -rf /", "vpn": True, "extra": 1, "sentinel": 0,
+                           "away_minutes": 30, "hide_unfocused": "no"}, f)
             with mock.patch.object(core, "CONFIG", path):
                 cfg = core.settings()
         self.assertEqual(cfg["ram_mb"], 8192)
@@ -35,6 +36,8 @@ class Settings(unittest.TestCase):
         self.assertTrue(cfg["vpn"])
         self.assertNotIn("extra", cfg)
         self.assertIs(cfg["sentinel"], True)                        # 0 is an int, not a bool
+        self.assertEqual(cfg["away_minutes"], 30)
+        self.assertIs(cfg["hide_unfocused"], True)
 
     def test_unreadable_file_means_defaults(self):
         with tempfile.TemporaryDirectory() as d:

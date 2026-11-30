@@ -52,6 +52,7 @@ Runs on Arch/Omarchy, Debian 12+, Ubuntu 24.04+, Fedora and openSUSE. Uninstall 
 - **Talk to a source, open a leak, research a story** in a workspace that exists only in memory. There is no virtual disk to seize or recover.
 - **One click.** No USB stick, no reboot, no Welcome Screen, no Tor setup. Your own keyboard layout just works.
 - **Bring things in, never out.** What you copy on your computer can be pasted in Tails (text and images). Nothing copied in Tails ever reaches your computer, and what a password manager marks as a secret is never shared.
+- **Nobody sees it when you step away.** The session is destroyed the moment your computer locks its screen, or after 10 minutes nobody used it, and Tails is covered whenever its window is not in front. **Ctrl+Alt+Backspace** destroys it at once.
 - **A tripwire while you work.** The session is destroyed at once if a debugger attaches, someone logs in remotely, or a new keyboard is plugged in. On Hyprland, it hides itself while your screen is being shared or recorded.
 
 ## What protects a session
@@ -66,6 +67,7 @@ Runs on Arch/Omarchy, Debian 12+, Ubuntu 24.04+, Fedora and openSUSE. Uninstall 
 | **VPN before Tor** | Optional WireGuard profile, for the VM only. The tunnel is its only route: if it drops, nothing leaves. The same firewall applies inside it, so a home or office VPN does not open that network to the VM. |
 | **Display** | The VM never touches your desktop. Its picture reaches Lethe over a private link; clipboard goes one way, on a read-only disc. |
 | **Sentinel** | Watches the host during a session and destroys it at the first sign of tampering. |
+| **Away** | The session ends when the screen locks (logind, or any screen locker) or after a while unused, so nobody who sits down at your computer finds it. Its window shows nothing while it is not in front. Panic key: **Ctrl+Alt+Backspace**, or `lethe stop` bound to a key of your desktop. |
 
 Tails itself is hardened on the way in: Tor Browser at its Safest level, no usage history, no automounting, and a quiet Lethe desktop with GNOME's own dock.
 
@@ -75,7 +77,7 @@ Tails itself is hardened on the way in: Tor Browser at its Safest level, no usag
 <br>
 
 - **Protect you from a compromised computer.** If the host's kernel or firmware is controlled by someone else, they see everything. For that threat, boot Tails from a USB stick on a machine you trust.
-- **Hide that you use it.** The Tails image and Lethe are on your disk. Session content is not.
+- **Hide that you use it.** The Tails image and Lethe are on your disk. Session content is not. The network relay keeps the times of your sessions out of the system journal, but starting the app is logged like starting any other app.
 - **Wipe everything.** Main guest memory is zero-filled. Small device buffers, and the copies of Tails' screen that Lethe and your graphics driver held to draw it, are freed, not wiped. Booting the host with `init_on_free=1` closes that gap.
 - **Stop a program that already runs as you from using your desktop.** Lethe closes the session's memory and controls to your other programs. It cannot stop one of them from disturbing the session (it can always end it), nor from asking your desktop for a picture of the screen or sending it keystrokes, on desktops that allow this without asking you.
 - **Hide Tor from your network**, unless you use the VPN option or Tor bridges.
@@ -89,7 +91,7 @@ Tails itself is hardened on the way in: Tor Browser at its Safest level, no usag
 
 1. The Tails image is verified, a sandbox is built, and Tails boots inside it.
 2. Lethe passes the Welcome Screen, applies stricter settings and connects to Tor by pressing keys, like a person would: the image stays byte-for-byte the signed original.
-3. Tails runs at your screen's real resolution and follows the window as you resize it. **Ctrl+Alt+F** is full screen; **Ctrl+Alt+V** types your clipboard where pasting cannot reach.
+3. Tails runs at your screen's real resolution and follows the window as you resize it. **Ctrl+Alt+F** is full screen; **Ctrl+Alt+V** types your clipboard where pasting cannot reach; **Ctrl+Alt+Backspace** destroys the session.
 4. When the session ends, its memory is overwritten and the window tells you what was wiped.
 
 </details>
