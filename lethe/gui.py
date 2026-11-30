@@ -373,7 +373,8 @@ class Window(Gtk.ApplicationWindow):
                 core.save_settings(self.cfg)
                 self.refresh()
             else:
-                ui(self.vpn_state.set_label, err[-1].replace("lethe-vpn: ", "").capitalize() if err else "Cancelled")
+                msg = err[-1].replace("lethe-vpn: ", "") if err else "cancelled"
+                ui(self.vpn_state.set_label, msg[:1].upper() + msg[1:])     # not capitalize(): "PrivateKey" stays as is
 
         threading.Thread(target=work, daemon=True).start()
 

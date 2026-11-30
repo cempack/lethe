@@ -15,7 +15,6 @@ Everything QEMU sends is bounds-checked: it is treated as hostile.
 """
 import mmap, os, socket, struct, threading
 
-import gi
 from gi.repository import Gio, GLib
 
 from .rfb import Frame, MAX_SIDE
