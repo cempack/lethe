@@ -63,7 +63,7 @@ Runs on Arch/Omarchy, Debian 12+, Ubuntu 24.04+, Fedora and openSUSE. Uninstall 
 | **Sandbox** | QEMU/KVM inside bubblewrap: no home folder, no desktop socket, no D-Bus, no capabilities, no nested namespaces. |
 | **Memory privacy** | Lethe, the sandbox, the VM and the wipe guard are closed to your other programs from the first moment of a session: no debugger, no reading their memory, no taking their open files. Lethe checks this on every start and tells you if your system cannot do it. |
 | **Network** | The VM has no network of its own. A separate relay carries its traffic behind a kernel firewall: public internet only, never your LAN or this computer. |
-| **VPN before Tor** | Optional WireGuard profile, for the VM only. The tunnel is its only route: if it drops, nothing leaves. |
+| **VPN before Tor** | Optional WireGuard profile, for the VM only. The tunnel is its only route: if it drops, nothing leaves. The same firewall applies inside it, so a home or office VPN does not open that network to the VM. |
 | **Display** | The VM never touches your desktop. Its picture reaches Lethe over a private link; clipboard goes one way, on a read-only disc. |
 | **Sentinel** | Watches the host during a session and destroys it at the first sign of tampering. |
 
