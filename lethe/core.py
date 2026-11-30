@@ -243,13 +243,26 @@ def cgroup_noswap():
     return read(f"/sys/fs/cgroup{cg}/memory.swap.max") == "0"
 
 
+def noswap_scope():
+    """The command that runs a program in a cgroup the kernel may never swap, or None if this
+    system cannot make one (no systemd user manager, no swap control in the cgroup tree)."""
+    if not shutil.which("systemd-run"):
+        return None
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0"]
+    try:
+        works = subprocess.run([*scope, "true"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        works = False
+    return scope if works else None
+
+
 def enter_noswap_scope(argv):
     """Re-exec inside a cgroup that the kernel may never swap. Everything Lethe
     holds (guest RAM, the copy of the guest screen) then stays off the disk."""
-    if cgroup_noswap() or "LETHE_SCOPED" in os.environ or not shutil.which("systemd-run"):
+    if cgroup_noswap() or "LETHE_SCOPED" in os.environ:
         return
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0"]
-    if subprocess.run([*scope, "true"], capture_output=True).returncode == 0:
+    scope = noswap_scope()
+    if scope:
         os.execvpe(scope[0], [*scope, "--", *argv], {**os.environ, "LETHE_SCOPED": "1"})
 
 
@@ -804,7 +817,8 @@ def audit(cfg=None):
         ("Not yet", "Downloaded and verified the first time you start."), "warn")
     add("isolation", has_kvm(), "Isolation", ("Hardware", "Sealed virtual machine with no disk, inside a sandbox."),
         ("Software", "No hardware virtualisation: sealed, but slow."), "warn")
-    safe = memlock_ok(cfg["ram_mb"]) or cgroup_noswap() or not disk_swap() or bool(shutil.which("systemd-run"))
+    # The app runs itself in a never-swapped cgroup when it can (enter_noswap_scope): ask whether it could.
+    safe = memlock_ok(cfg["ram_mb"]) or cgroup_noswap() or not disk_swap() or noswap_scope() is not None
     add("memory", safe, "Memory", ("Locked", "Never swapped to disk. Overwritten with zeros when the session ends."),
         ("Exposed", "Session memory could be written to the swap file."))
     if cfg["vpn"]:
