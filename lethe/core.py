@@ -33,6 +33,11 @@ META_URL = "https://tails.net/install/v2/Tails/amd64/stable/latest.json"
 KEY_URL = "https://tails.net/tails-signing.key"
 # Tails signing key, pinned: https://tails.net/doc/about/openpgp_keys/
 TAILS_FPR = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F"
+# Feather, the Monero wallet a session can carry (optional: `lethe feather`). Its signing key ships
+# with Lethe, root-owned, and is pinned too: https://docs.featherwallet.org/guides/verify
+FEATHER_FPR = "8185E158A33330C7FD61BC0D1F76E155CEFBA71C"
+FEATHER_KEY = os.path.join(LIB, "assets", "featherwallet.asc")
+FEATHER_SITE = "https://featherwallet.org"
 # -q: ignore ~/.curlrc, which could redirect or weaken any of this.
 CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fL", "--retry", "3"]
 # cpus 0 = automatic: half the cores, at most 4
@@ -100,13 +105,18 @@ def latest(timeout=30):
 
 
 def signed_by_tails(iso, sig, key, fresh=False):
-    """True only if `sig` is a valid signature of `iso` made by the pinned Tails key.
+    """True only if `sig` is a valid signature of `iso` made by the pinned Tails key."""
+    return signed_by(iso, sig, key, TAILS_FPR, fresh)
+
+
+def signed_by(data, sig, key, fpr, fresh=False):
+    """True only if `sig` is a valid signature of `data` made by the key pinned as `fpr`.
 
     The key file is untrusted input: whatever it holds, the result counts only
     when gpg reports the pinned primary-key fingerprint, and nothing else about
     the signature is wrong. `fresh` (a new download) also refuses an expired key;
-    an image already on disk may outlive the key it was verified with.
-    `iso` is a path, or an open descriptor: then exactly what it holds is checked,
+    a file already on disk may outlive the key it was verified with.
+    `data` is a path, or an open descriptor: then exactly what it holds is checked,
     whatever happens to the name it was opened by.
     """
     home = os.path.join(RUNTIME, f"{APP}-gpg-{os.getpid()}-{threading.get_ident()}")
@@ -114,15 +124,15 @@ def signed_by_tails(iso, sig, key, fresh=False):
     try:
         env = {"GNUPGHOME": home, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
         subprocess.run(["gpg", "--batch", "--quiet", "--no-autostart", "--import", key], env=env, capture_output=True)
-        if isinstance(iso, int):
-            os.lseek(iso, 0, os.SEEK_SET)
+        if isinstance(data, int):
+            os.lseek(data, 0, os.SEEK_SET)
         out = subprocess.run(["gpg", "--batch", "--no-autostart", "--status-fd", "1", "--verify", sig,
-                              "-" if isinstance(iso, int) else iso], env=env, text=True, stderr=subprocess.DEVNULL,
-                             stdin=iso if isinstance(iso, int) else subprocess.DEVNULL, stdout=subprocess.PIPE).stdout
+                              "-" if isinstance(data, int) else data], env=env, text=True, stderr=subprocess.DEVNULL,
+                             stdin=data if isinstance(data, int) else subprocess.DEVNULL, stdout=subprocess.PIPE).stdout
         # "[GNUPG:] VALIDSIG <signing-subkey-fpr> ... <primary-key-fpr>"
         status = [l.split() for l in out.splitlines() if l.startswith("[GNUPG:] ") and len(l.split()) > 1]
         wrong = {"BADSIG", "ERRSIG", "REVKEYSIG"} | ({"EXPKEYSIG", "EXPSIG"} if fresh else set())
-        return (any(s[1] == "VALIDSIG" and s[-1] == TAILS_FPR for s in status if len(s) > 2)
+        return (any(s[1] == "VALIDSIG" and s[-1] == fpr for s in status if len(s) > 2)
                 and not any(s[1] in wrong for s in status))
     finally:
         shutil.rmtree(home, ignore_errors=True)
@@ -188,6 +198,110 @@ def image_version(fd):
         return m.group(1).decode() if m else None
     except OSError:
         return None
+
+
+# ── Feather: the Monero wallet a session can carry ───────────────────────────
+# Tails does not ship a Monero wallet. With `lethe feather`, Lethe keeps the official Linux build
+# of Feather next to the Tails image, verified against Feather's pinned signing key, and checks it
+# again before every session. The session gets it on the read-only config disc, like everything
+# else: Tails itself stays byte-for-byte the signed original, and the wallet lives in its memory.
+
+def feather_version():
+    v = read(os.path.join(DATA, "feather-current"))
+    return v if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) else ""
+
+
+def feather_zip(version):
+    return os.path.join(DATA, f"feather-{version}-linux.zip")
+
+
+def _feather_member(fd, version):
+    """The program inside a Feather release archive, read from the open descriptor `fd`.
+    The archive holds exactly one file, named after the release it is."""
+    import zipfile
+    with os.fdopen(os.dup(fd), "rb") as f, zipfile.ZipFile(f) as z:
+        names = z.namelist()
+        if names != [f"feather-{version}"]:
+            raise LetheError(f"The Feather archive holds {names}, not Feather {version}.")
+        return z.read(names[0])
+
+
+def feather_update(progress=lambda text, fraction: None):
+    """Download and verify the latest Feather release. Returns its version."""
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    lock = open(os.path.join(DATA, ".lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        progress("Checking for the latest Feather release", None)
+        try:
+            meta = json.loads(subprocess.run([*CURL, "-sS", f"{FEATHER_SITE}/updates.json"], check=True,
+                                             capture_output=True, timeout=120).stdout)
+            version = str(meta["platform"]["linux"]["version"])
+        except Exception as e:
+            raise LetheError(f"Could not reach featherwallet.org ({e})")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            raise LetheError("unexpected Feather release metadata")
+        zp = feather_zip(version)
+        if feather_version() == version and os.path.isfile(zp) and os.path.isfile(zp + ".asc"):
+            return version
+        url = f"{FEATHER_SITE}/files/releases/linux/{os.path.basename(zp)}"
+        progress(f"Downloading Feather {version}", None)
+        try:
+            subprocess.run([*CURL, "-sS", "-o", zp + ".part", url], check=True)
+            subprocess.run([*CURL, "-sS", "-o", zp + ".asc.part", url + ".asc"], check=True)
+        except subprocess.CalledProcessError:
+            raise LetheError("Download failed. Check your connection and try again.")
+        progress("Verifying the Feather signature", None)
+        fd = os.open(zp + ".part", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            if not signed_by(fd, zp + ".asc.part", FEATHER_KEY, FEATHER_FPR, fresh=True):
+                raise LetheError("The download is NOT signed by the Feather developers. It has been discarded.")
+            _feather_member(fd, version)
+        except Exception:
+            for f in (zp + ".part", zp + ".asc.part"):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(fd)
+        os.replace(zp + ".asc.part", zp + ".asc")
+        os.replace(zp + ".part", zp)
+        os.chmod(zp, 0o400)
+        with open(os.path.join(DATA, "feather-current"), "w") as f:
+            f.write(version + "\n")
+        for name in os.listdir(DATA):
+            if name.startswith("feather-") and name != "feather-current" and not name.startswith(f"feather-{version}-"):
+                os.unlink(os.path.join(DATA, name))
+        return version
+    finally:
+        lock.close()
+
+
+def feather_remove():
+    for name in os.listdir(DATA) if os.path.isdir(DATA) else ():
+        if name.startswith("feather-"):
+            os.unlink(os.path.join(DATA, name))
+
+
+def feather_program():
+    """The verified Feather program, as bytes, or None if no session should carry one.
+    Checked against the pinned key on every call, from one open file: what is checked is what is used."""
+    version = feather_version()
+    if not version:
+        return None
+    zp = feather_zip(version)
+    try:
+        fd = os.open(zp, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        raise LetheError("Feather was set up but its file is gone. Run `lethe feather` again.")
+    try:
+        if not signed_by(fd, zp + ".asc", FEATHER_KEY, FEATHER_FPR):
+            raise LetheError("Feather on disk was modified after it was verified. Run `lethe feather` again.")
+        return _feather_member(fd, version)
+    finally:
+        os.close(fd)
 
 
 # ── Config disc: a tiny read-only ISO 9660 image handed to the guest ─────────
@@ -483,6 +597,11 @@ class Session:
                      "EXT.JSN": "guest/extension/metadata.json", "MARK.SVG": "guest/extension/mark.svg"}
             data = {n: open(os.path.join(LIB, p), "rb").read() for n, p in files.items()
                     if os.path.exists(os.path.join(LIB, p))}
+            # Feather, if you asked for it: verified again here, read from what was verified.
+            wallet = feather_program()
+            if wallet:
+                data["FEATHER.BIN"] = wallet
+                data["FEATHER.PNG"] = open(os.path.join(LIB, "assets", "feather.png"), "rb").read()
             # The host's display scale, so text in Tails comes out the size you are used to.
             data["SCALE.TXT"] = f"{max(1.0, min(3.0, float(cfg.get('scale', 1)))):.2f}\n".encode()
             disc = seal.copy(build_iso("LETHE", data), "lethe-config", mode=0o444)
@@ -795,6 +914,10 @@ def audit(cfg=None):
     add("display", True, "Display", ("Isolated", "No access to your desktop, clipboard, camera or microphone."), None)
     add("sleep", bool(shutil.which("systemd-inhibit")), "Sleep", ("Guarded", "The session is destroyed before the computer sleeps."),
         ("Unguarded", "Sleep cannot be intercepted on this system."), "warn")
+    if feather_version():
+        add("wallet", os.path.isfile(feather_zip(feather_version())), "Monero wallet",
+            (f"Feather {feather_version()}", "Verified against Feather's signing key before every start."),
+            ("Missing", "Feather was set up but its file is gone. Run `lethe feather` again."), "warn")
     add("integrity", SEALED, "Integrity",
         ("Sealed", "Lethe's own files are root-owned and checked before each session."),
         ("Unsealed", "Running from a folder your user can modify."), "warn")

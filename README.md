@@ -44,6 +44,7 @@ Press **End Session** and its memory is overwritten with zeros.
 | `lethe start` | open it and start a session at once |
 | `lethe stop` | destroy the running session immediately |
 | `lethe doctor` | check every protection on this machine |
+| `lethe feather` | carry the Feather Monero wallet in every session |
 
 Runs on Arch/Omarchy, Debian 12+, Ubuntu 24.04+, Fedora and openSUSE. Uninstall with `./install.sh --uninstall`.
 
@@ -53,6 +54,19 @@ Runs on Arch/Omarchy, Debian 12+, Ubuntu 24.04+, Fedora and openSUSE. Uninstall 
 - **One click.** No USB stick, no reboot, no Welcome Screen, no Tor setup. Your own keyboard layout just works.
 - **Bring things in, never out.** What you copy on your computer can be pasted in Tails (text and images). Nothing copied in Tails ever reaches your computer, and what a password manager marks as a secret is never shared.
 - **A tripwire while you work.** The session is destroyed at once if a debugger attaches, someone logs in remotely, or a new keyboard is plugged in. On Hyprland, it hides itself while your screen is being shared or recorded.
+
+## A Monero wallet, if you need one
+
+Tails has no Monero wallet. `lethe feather` adds [Feather](https://featherwallet.org) to every session:
+
+- **Verified like Tails.** The official Linux build is checked against Feather's signing key, pinned by fingerprint
+  (`8185 E158 A333 30C7 FD61 BC0D 1F76 E155 CEFB A71C`, shipped with Lethe), when it is downloaded and again before
+  every session. The daily update keeps it current; `lethe feather remove` stops carrying it.
+- **Nothing added to Tails.** It reaches the session on the read-only config disc and runs from memory, through Tails' own Tor.
+- **Strict from the first start.** Onion services only (nodes, updates, everything), locked after 5 minutes unused,
+  no logs, no price or news feeds.
+- **Amnesic.** Wallets live in the session's memory: restore yours from its seed (a 16-word Polyseed knows its own
+  restore height) and it is gone when the session ends. Write the seed on paper, never on the computer.
 
 ## What protects a session
 
@@ -99,5 +113,5 @@ Website: **[lethe.elliotmoreau.fr](https://lethe.elliotmoreau.fr)**. Its source 
 ---
 
 <div align="center">
-<sub>Security audit and hardening pass by <b>Claude Mythos 5.2</b>. Inter typeface under the SIL Open Font License (<code>assets/Inter-LICENSE.txt</code>).</sub>
+<sub>Security audit and hardening pass by <b>Claude Mythos 5.2</b>. Inter typeface under the SIL Open Font License (<code>assets/Inter-LICENSE.txt</code>). Feather icon © The Monero Project, BSD-3-Clause.</sub>
 </div>
