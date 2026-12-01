@@ -56,8 +56,56 @@ g org.gnome.Console theme night
 g org.gnome.nautilus.window-state initial-size '(1080, 700)'
 g org.gnome.nautilus.icon-view default-zoom-level 'large'
 g org.gnome.TextEditor style-variant dark
+# Feather, the Monero wallet, when Lethe carries it (`lethe feather` on your computer; Lethe checked
+# its signature before this session). It runs from memory like the rest of Tails and uses Tails'
+# own Tor. Its wallets are in memory too: restore yours from its seed in a session, and it is gone
+# when the session ends. Its settings are the strictest ones: onion services only, locked after
+# 5 minutes unused, no logs, no price or news feeds.
+W=""
+if [ -f "$D/feather.bin" ]; then
+  F="$HOME/.local/lib/feather"
+  mkdir -p "$F" "$HOME/Feather/feather_data" "$HOME/.local/share/applications" \
+    "$HOME/.local/share/icons/hicolor/256x256/apps"
+  mv "$D/feather.bin" "$F/feather" && chmod 0500 "$F/feather"
+  cp "$D/feather.png" "$HOME/.local/share/icons/hicolor/256x256/apps/feather.png"
+  # Keys and values from Feather's src/utils/config.cpp. On Tails, Feather keeps its data next to
+  # where it runs (~/Feather/feather_data), so that is where it starts.
+  cat >"$HOME/Feather/feather_data/settings.json" <<'JSON'
+{
+    "proxy": 1,
+    "useLocalTor": true,
+    "torPrivacyLevel": 2,
+    "torOnlyAllowOnion": true,
+    "useOnionNodes": true,
+    "inactivityLockEnabled": true,
+    "inactivityLockTimeout": 5,
+    "lockOnMinimize": true,
+    "disableLogging": true,
+    "writeStackTraceToDisk": false,
+    "writeRecentlyOpenedWallets": false,
+    "showTrayIcon": false,
+    "enabledPlugins": ["calc"],
+    "warnOnExternalLink": true,
+    "skin": "Breeze/Dark"
+}
+JSON
+  cat >"$HOME/.local/share/applications/feather.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Feather
+GenericName=Monero Wallet
+Comment=Monero wallet, over Tor
+Exec=$F/feather
+Path=$HOME/Feather
+Icon=feather
+StartupWMClass=feather
+Categories=Office;Finance;
+DESKTOP
+  W=", 'feather.desktop'"
+fi
+
 # Launcher favourites: what makes sense in a VM (no USB installer, no Persistent Storage).
-g org.gnome.shell favorite-apps "['org.boum.tails.TorBrowser.desktop', 'tca.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.World.Secrets.desktop', 'org.gnome.TextEditor.desktop', 'tails-documentation.desktop']"
+g org.gnome.shell favorite-apps "['org.boum.tails.TorBrowser.desktop', 'tca.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Console.desktop', 'org.gnome.World.Secrets.desktop'$W, 'org.gnome.TextEditor.desktop', 'tails-documentation.desktop']"
 
 # Keep no history of what was opened or used.
 g org.gnome.desktop.privacy remember-recent-files false

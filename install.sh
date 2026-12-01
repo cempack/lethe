@@ -90,7 +90,8 @@ $SUDO cp -r --no-preserve=all "$here"/guest/. "$LIB/guest/"
 $SUDO chown -R root:root "$LIB/guest" && $SUDO chmod -R u=rwX,go=rX "$LIB/guest"
 $SUDO install -o root -g root -m 0644 "$here"/assets/lethe.svg "$here"/assets/lethe.css \
   "$here"/assets/wallpaper.png "$here"/assets/wallpaper-online.png \
-  "$here"/assets/Inter.ttf "$here"/assets/Inter-LICENSE.txt "$LIB/assets/"
+  "$here"/assets/Inter.ttf "$here"/assets/Inter-LICENSE.txt \
+  "$here"/assets/featherwallet.asc "$here"/assets/feather.png "$LIB/assets/"
 $SUDO install -d -o root -g root -m 0755 "$LIB/assets/icons"
 $SUDO install -o root -g root -m 0644 "$here"/assets/icons/*.svg "$LIB/assets/icons/"
 $SUDO install -D -o root -g root -m 0755 "$here/lethe.py" /usr/local/bin/lethe
