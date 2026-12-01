@@ -165,7 +165,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-UMask=0077'
+UMask=0077
+# One relay starts and stops with every session: at info level, the journal would keep when each
+# session began, when it ended and how long it lasted, for anyone who can read it. Errors stay.
+LogLevelMax=notice'
   # Kernel firewall for the relay only: public internet (Tor), never this
   # machine, the LAN, VPN/Tailscale ranges or containers. The relay is IPv4-only,
   # so all of IPv6 is closed as well.

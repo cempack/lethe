@@ -36,9 +36,11 @@ TAILS_FPR = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F"
 # -q: ignore ~/.curlrc, which could redirect or weaken any of this.
 CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fL", "--retry", "3"]
 # cpus 0 = automatic: half the cores, at most 4
+# away: destroy the session when the screen locks or after away_minutes unused (0 = only on lock).
+# hide_unfocused: show nothing of Tails while its window is not in front.
 DEFAULTS = {"ram_mb": 4096, "cpus": 0, "width": 1920, "height": 1080, "skip_welcome": True,
             "harden_guest": True, "auto_tor": True, "vpn": False, "sentinel": True,
-            "clipboard": True}
+            "clipboard": True, "away": True, "away_minutes": 10, "hide_unfocused": True}
 
 
 class LetheError(Exception):
