@@ -10,7 +10,7 @@ The work per frame is small: the geometry and the light do not change, so everyt
 on them is worked out once per size. A frame only looks up which part of the surface faces each
 cell, and slides the rows of the reflection.
 """
-import math, threading
+import threading
 
 from . import moon
 from .moon import TAU, TW

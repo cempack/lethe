@@ -166,7 +166,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-UMask=0077'
+UMask=0077
+# One relay starts and stops with every session: at info level, the journal would keep when each
+# session began, when it ended and how long it lasted, for anyone who can read it. Errors stay.
+LogLevelMax=notice'
   # Kernel firewall for the relay only: public internet (Tor), never this
   # machine, the LAN, VPN/Tailscale ranges or containers. The relay is IPv4-only,
   # so all of IPv6 is closed as well.
@@ -205,7 +208,8 @@ ExecStart=$PASST
 $DENY
 $HARDENING
 EOF
-  # Same relay, started inside the WireGuard-only namespace: no tunnel, no route.
+  # Same relay, started inside the WireGuard-only namespace: no tunnel, no route. The same
+  # firewall too: a profile for a home or office VPN would otherwise open that network to the VM.
   $SUDO tee /etc/systemd/system/lethe-vpn-net@.service >/dev/null <<EOF
 [Unit]
 Description=Lethe network relay (WireGuard only)
@@ -217,6 +221,7 @@ CollectMode=inactive-or-failed
 User=$NET_USER
 NetworkNamespacePath=/run/netns/lethe
 ExecStart=$PASST
+$DENY
 $HARDENING
 EOF
   $SUDO tee /etc/systemd/system/lethe-vpn.service >/dev/null <<EOF

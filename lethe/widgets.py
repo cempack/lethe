@@ -228,8 +228,9 @@ class Display(Gtk.Widget):
         super().__init__(focusable=True, hexpand=True, vexpand=True)
         self.add_css_class("vm")
         self.texture = self.control = None
-        self.on_paste = self.on_fullscreen = lambda: None
+        self.on_paste = self.on_fullscreen = self.on_panic = lambda: None
         self.translator, self.scroll = keys.Translator(), 0.0
+        self.used = time.monotonic()                         # last time someone typed, pointed or clicked here
         self.hidden = Gdk.Cursor.new_from_name("none")       # until the VM hands us its pointer image
         self.set_cursor(self.hidden)
         self.shown = 0                                       # frames drawn, for measuring
@@ -311,7 +312,11 @@ class Display(Gtk.Widget):
             snap.append_texture(self.texture, rect)
 
     def _key(self, _ctl, keyval, keycode, state, down):
+        self.used = time.monotonic()
         both = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
+        if down and keyval == Gdk.KEY_BackSpace and state & both == both:
+            self.on_panic()                                  # Ctrl+Alt+Backspace: destroy the session, now
+            return True
         if down and keyval in (Gdk.KEY_v, Gdk.KEY_V) and state & both == both:
             self.on_paste()                                  # Ctrl+Alt+V: type this computer's text
             return True
@@ -328,7 +333,7 @@ class Display(Gtk.Widget):
         return True
 
     def _move(self, x, y):
-        self.last = (x, y)
+        self.last, self.used = (x, y), time.monotonic()
         if self.control and self.texture:
             ox, oy, w, h = self._rect()
             self.control.move((x - ox) / w, (y - oy) / h)
@@ -347,6 +352,7 @@ class Display(Gtk.Widget):
             self.control.move(fx, fy)
 
     def _click(self, gesture, x, y, down):
+        self.used = time.monotonic()
         self.grab_focus()
         name = {1: "left", 2: "middle", 3: "right"}.get(gesture.get_current_button())
         if self.control and name:
@@ -354,6 +360,7 @@ class Display(Gtk.Widget):
             self.control.button(name, down)
 
     def _scroll(self, _ctl, _dx, dy):
+        self.used = time.monotonic()
         self.scroll += dy
         while self.control and abs(self.scroll) >= 1:
             name = "wheel-down" if self.scroll > 0 else "wheel-up"

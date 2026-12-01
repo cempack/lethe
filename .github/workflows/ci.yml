@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The distribution's own Python, as Lethe runs on it, with PyGObject and GTK 4 for the window's code.
+      - name: Install dependencies
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-4.0 shellcheck
+      - name: Lint (undefined names, unused imports, syntax)
+        run: pipx run ruff check --select F,E9 --output-format github lethe tools tests
+      - name: Shell scripts
+        run: shellcheck --severity=warning install.sh guest/setup.sh
+      - name: The app's modules load
+        run: /usr/bin/python3 -c "import lethe.gui, lethe.cli"
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v

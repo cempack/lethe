@@ -13,7 +13,7 @@ import errno, hashlib, os, signal, stat, subprocess, sys, threading, time, types
 from .widgets import (Column, Display, Gtk, GLib, Meter, Pango, box, button, check_row, clear, dot, icon_button,
                       image, label, log, margins, panel, set_state, setting_row, setup_style, ui, NEEDS_ALPHA)
 from gi.repository import Gdk, Gio          # versions are pinned in widgets
-from . import core, dbusdisplay, pilot, rfb, sentinel
+from . import away, core, dbusdisplay, pilot, rfb, sentinel
 from .orb import Orb
 
 APP_ID = "org.lethe.App"
@@ -40,6 +40,8 @@ class Window(Gtk.ApplicationWindow):
         self.serial, self.pointer, self.threat, self.latest = 0, None, None, None
         self.columns, self.vm_size, self.vm_size_at, self.vm_asked, self.vm_retries = [], None, 0, 0, 3
         self.pending, self.ticks = None, 0
+        self.worker, self.cancelled = None, threading.Event()   # the thread running a session, and its stop flag
+        self.capturing, self.away_warned = False, False
         self.meter = Meter("display")
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=220)
         self.stack.set_size_request(*SIZE)
@@ -51,6 +53,7 @@ class Window(Gtk.ApplicationWindow):
         self.clip_ready = False
         self._clipboard_watch()
         self.connect("close-request", self._closing)
+        self.lock_watch = away.LockWatch(self._screen_locked)
         GLib.timeout_add_seconds(1, self._tick)
         self.autostart = bool(os.environ.pop("LETHE_AUTOSTART", None))     # `lethe start`
         self.refresh()
@@ -171,6 +174,14 @@ class Window(Gtk.ApplicationWindow):
                     setting_row("Share your clipboard with Tails",
                                 "What you copy on this computer can be pasted in Tails. Never the other way.",
                                 self._switch("clipboard")))
+        minutes = max(0, self.cfg["away_minutes"])
+        self._group(col, "When You Step Away",
+                    setting_row("End the session",
+                                "When this computer locks its screen" + (f", or after {minutes} minutes without using "
+                                                                         "the session." if minutes else "."),
+                                self._switch("away")),
+                    setting_row("Hide it behind other windows",
+                                "Tails is covered while its window is not in front.", self._switch("hide_unfocused")))
         self._group(col, "Sentinel",
                     setting_row("Watch this computer during sessions",
                                 "Destroys the session if a debugger attaches, someone logs in remotely, or a "
@@ -372,7 +383,8 @@ class Window(Gtk.ApplicationWindow):
                 core.save_settings(self.cfg)
                 self.refresh()
             else:
-                ui(self.vpn_state.set_label, err[-1].replace("lethe-vpn: ", "").capitalize() if err else "Cancelled")
+                msg = err[-1].replace("lethe-vpn: ", "") if err else "cancelled"
+                ui(self.vpn_state.set_label, msg[:1].upper() + msg[1:])     # not capitalize(): "PrivateKey" stays as is
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -441,7 +453,9 @@ class Window(Gtk.ApplicationWindow):
         self.vm_size = self._fit(width * scale, (height - bar) * scale)
         self.vm_asked = 0
         cfg = {**self.cfg, "width": self.vm_size[0], "height": self.vm_size[1], "scale": scale}
-        threading.Thread(target=self._run, args=(cfg, outdated), daemon=True).start()
+        self.cancelled.clear()
+        self.worker = threading.Thread(target=self._run, args=(cfg, outdated), daemon=True)
+        self.worker.start()
 
     def _cancel(self):
         if self.pending is not None:
@@ -472,15 +486,25 @@ class Window(Gtk.ApplicationWindow):
 
     def _run(self, cfg, outdated):
         """The whole life of one session, on a worker thread."""
-        error, wiped = None, 0
+        error, wiped, cancelled = None, 0, None
+
+        def progress(_text, f):
+            if self.cancelled.is_set():                    # Cancel, or Lethe closing, during the download
+                raise core.Cancelled("You cancelled the launch")
+            ui(self.step, "update", f"{f:.0%}" if f else "")
+
         try:
             if outdated:
                 try:
-                    core.update(lambda _text, f: ui(self.step, "update", f"{f:.0%}" if f else ""))
+                    core.update(progress)
+                except core.Cancelled:
+                    raise
                 except core.LetheError:
                     if not core.current_iso():
                         raise                              # offline with an older image: carry on with it
             self.session = core.Session(cfg, stage=lambda name: ui(self.step, name))
+            if self.cancelled.is_set():                    # set before destroy_session could see the session
+                self.session.destroy("You cancelled the launch")
             vpn = self.session.start()
             self.control = rfb.Control(self.session.qmp)
             self.screen = self._open_screen()
@@ -502,6 +526,8 @@ class Window(Gtk.ApplicationWindow):
             else:
                 ui(self._go_live, vpn, False, None)
             self.session.vm.wait()
+        except core.Cancelled as e:                        # called off before Tails was up: not a failure
+            cancelled = str(e)
         except core.LetheError as e:
             error = str(e)
         except Exception as e:                             # never leave a half-built session behind
@@ -515,7 +541,7 @@ class Window(Gtk.ApplicationWindow):
             session, started = self.session, self.session and self.session.started
             if session:
                 wiped = session.finish(lambda f: ui(self.wipe_bar.set_fraction, f))
-            why = error or self.threat or (session and session.why)
+            why = error or self.threat or (session and session.why) or cancelled
             self.session = self.screen = self.control = self.watch = None
             self.clip_ready, self.shared = False, None
             ui(self._ended, why, wiped, time.time() - started if started else 0, bool(error), bool(self.threat))
@@ -530,7 +556,7 @@ class Window(Gtk.ApplicationWindow):
         self.vstack.add_named(self._live(), "live")
         viewer.set_child(self.vstack)
         viewer.connect("close-request", lambda *_: self._cancel() or True)   # closing it ends the session
-        viewer.connect("notify::is-active", lambda *_: self.share_clipboard())
+        viewer.connect("notify::is-active", lambda *_: (self.share_clipboard(), self._curtain()))
         # Full screen means the whole screen: the session bar goes away with the window's edges.
         viewer.connect("notify::fullscreened", lambda *_: self.bar.set_visible(not viewer.is_fullscreen()))
         viewer.add_tick_callback(self._frame)               # once per display refresh
@@ -566,6 +592,7 @@ class Window(Gtk.ApplicationWindow):
         end = box(False, 6, valign=Gtk.Align.CENTER)
         end.append(icon_button("fullscreen", "Full Screen (Ctrl+Alt+F)", self._toggle_fullscreen))
         self.end_session = button("End Session", "end", lambda: self.destroy_session("You ended the session"))
+        self.end_session.set_tooltip_text("Destroy the session now: Ctrl+Alt+Backspace")
         end.append(self.end_session)
         bar.set_end_widget(end)
         self.folded = None
@@ -573,12 +600,15 @@ class Window(Gtk.ApplicationWindow):
         self.display = Display()
         self.display.on_paste = self.paste
         self.display.on_fullscreen = self._toggle_fullscreen
+        self.display.on_panic = self.panic
         overlay = Gtk.Overlay(child=self.display, vexpand=True)
         self.curtain = box(css="curtain", visible=False)
         inner = box(spacing=8, valign=Gtk.Align.CENTER, vexpand=True)
         inner.append(image("lethe", 48))
-        inner.append(margins(label("Hidden while your screen is being captured", "headline", 0.5, wrap=True), top=10))
-        inner.append(label("The session reappears when the recording or screen share stops.", "caption", 0.5, wrap=True))
+        self.curtain_title = label("", "headline", 0.5, wrap=True)
+        self.curtain_text = label("", "caption", 0.5, wrap=True)
+        inner.append(margins(self.curtain_title, top=10))
+        inner.append(self.curtain_text)
         self.curtain.append(inner)
         overlay.add_overlay(self.curtain)
         # Messages float over the top of the picture. They take no room of their own, so Tails is
@@ -714,7 +744,9 @@ class Window(Gtk.ApplicationWindow):
         if notes:
             self._warn(" ".join(notes), 20)
         self.display.control = self.control
+        self.display.used, self.away_warned = time.monotonic(), False
         self.show("live")
+        self._curtain()
         self.display.grab_focus()
         self.clip_ready = bool(autopilot and getattr(autopilot, "desktop", False))
         self.share_clipboard()
@@ -739,7 +771,7 @@ class Window(Gtk.ApplicationWindow):
         elif severity == "warning":
             ui(self._warn, f"{title}. {detail}")
         else:
-            ui(self.curtain.set_visible, severity == "capture")
+            ui(self._capture, severity == "capture")
 
     def _frame(self, *_):
         """Once per display refresh of the session window: the VM's size and picture follow it."""
@@ -790,9 +822,57 @@ class Window(Gtk.ApplicationWindow):
         if self.session and self.session.started:
             t = int(time.time() - self.session.started)
             self.clock.set_label(f"{t // 3600:d}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60:02d}:{t % 60:02d}")
+        if self.session and self.cfg["away"]:
+            self._check_away()
         return True
 
+    # ── away from the computer (see away.py) ──────────────────────────────────
+    def _screen_locked(self):
+        if self.cfg["away"] and self._busy():
+            self.destroy_session("This computer locked its screen")
+
+    def _check_away(self):
+        """Once a second during a session: a screen locker running, or nobody using the session."""
+        if away.locker_running():
+            return self.destroy_session("This computer locked its screen")
+        minutes = max(0, self.cfg["away_minutes"])
+        if not minutes or not self._is_live():
+            return
+        unused = time.monotonic() - self.display.used
+        if unused >= minutes * 60:
+            self.destroy_session(f"No one used the session for {minutes} minutes")
+        elif unused >= minutes * 60 - 60:
+            if not self.away_warned:
+                self.away_warned = True
+                self._warn("No one is using this session: it will be destroyed in a minute.", 60)
+        else:
+            self.away_warned = False
+
+    def panic(self):
+        """Ctrl+Alt+Backspace: nothing of Tails stays on screen, and the session is destroyed at once."""
+        self.display.clear()
+        self.destroy_session("You pressed the panic key")
+
+    def _capture(self, on):
+        self.capturing = on
+        self._curtain()
+
+    def _curtain(self):
+        """Tails is covered while the screen is being captured, and (if set) while its window is not in front."""
+        hidden = self.cfg["hide_unfocused"] and not self.viewer.is_active()
+        if self.capturing:
+            self.curtain_title.set_label("Hidden while your screen is being captured")
+            self.curtain_text.set_label("The session reappears when the recording or screen share stops.")
+        else:
+            self.curtain_title.set_label("Hidden while Lethe is in the background")
+            self.curtain_text.set_label("Click here to come back to your session.")
+        self.curtain.set_visible(self._is_live() and (self.capturing or hidden))
+
+    def _busy(self):
+        return bool(self.session or (self.worker and self.worker.is_alive()))
+
     def destroy_session(self, why):
+        self.cancelled.set()                  # before the session exists (the download), this is what stops it
         if self.session:
             self.session.destroy(why)
 
@@ -812,7 +892,7 @@ class Window(Gtk.ApplicationWindow):
     def _ending(self):
         self.display.control = None
         self.display.clear()
-        self.pointer = None
+        self.pointer, self.capturing = None, False
         self.curtain.set_visible(False)
         self.alert.set_reveal_child(False)
         self.end_title.remove_css_class("critical")
@@ -850,10 +930,10 @@ class Window(Gtk.ApplicationWindow):
         self.end_button.set_visible(True)
 
     def _closing(self, *_):
-        if self.session:                      # leaving Lethe ends the session
-            self.session.destroy("You closed Lethe")
+        if self._busy():                      # leaving Lethe ends the session, or the launch under way
+            self.destroy_session("You closed Lethe")
             deadline = time.time() + 8
-            while self.session and time.time() < deadline:
+            while self._busy() and time.time() < deadline:
                 GLib.MainContext.default().iteration(False)
                 time.sleep(0.02)
         self.viewer.destroy()

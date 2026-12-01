@@ -41,13 +41,19 @@ FEATHER_SITE = "https://featherwallet.org"
 # -q: ignore ~/.curlrc, which could redirect or weaken any of this.
 CURL = ["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fL", "--retry", "3"]
 # cpus 0 = automatic: half the cores, at most 4
+# away: destroy the session when the screen locks or after away_minutes unused (0 = only on lock).
+# hide_unfocused: show nothing of Tails while its window is not in front.
 DEFAULTS = {"ram_mb": 4096, "cpus": 0, "width": 1920, "height": 1080, "skip_welcome": True,
             "harden_guest": True, "auto_tor": True, "vpn": False, "sentinel": True,
-            "clipboard": True}
+            "clipboard": True, "away": True, "away_minutes": 10, "hide_unfocused": True}
 
 
 class LetheError(Exception):
     pass
+
+
+class Cancelled(LetheError):
+    """The launch was called off (by you, or by a tripwire) before the session was up."""
 
 
 def read(path, default=""):
@@ -155,10 +161,15 @@ def update(progress=lambda text, fraction: None):
             return version
         if not os.path.isfile(iso):
             dl = subprocess.Popen([*CURL, "-sS", "-C", "-", "-o", part, url])
-            while dl.poll() is None:
-                have = os.path.getsize(part) if os.path.exists(part) else 0
-                progress(f"Downloading Tails {version}", have / size if size else None)
-                time.sleep(0.3)
+            try:
+                while dl.poll() is None:
+                    have = os.path.getsize(part) if os.path.exists(part) else 0
+                    progress(f"Downloading Tails {version}", have / size if size else None)
+                    time.sleep(0.3)
+            finally:                                    # `progress` may raise (a cancelled launch): curl goes too
+                if dl.poll() is None:
+                    dl.kill()
+                    dl.wait()
             if dl.returncode != 0 and not (os.path.exists(part) and os.path.getsize(part) == size):
                 raise LetheError("Download failed. Check your connection and try again.")
             progress("Checking the download fingerprint", None)
@@ -348,13 +359,26 @@ def cgroup_noswap():
     return read(f"/sys/fs/cgroup{cg}/memory.swap.max") == "0"
 
 
+def noswap_scope():
+    """The command that runs a program in a cgroup the kernel may never swap, or None if this
+    system cannot make one (no systemd user manager, no swap control in the cgroup tree)."""
+    if not shutil.which("systemd-run"):
+        return None
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0"]
+    try:
+        works = subprocess.run([*scope, "true"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        works = False
+    return scope if works else None
+
+
 def enter_noswap_scope(argv):
     """Re-exec inside a cgroup that the kernel may never swap. Everything Lethe
     holds (guest RAM, the copy of the guest screen) then stays off the disk."""
-    if cgroup_noswap() or "LETHE_SCOPED" in os.environ or not shutil.which("systemd-run"):
+    if cgroup_noswap() or "LETHE_SCOPED" in os.environ:
         return
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "MemorySwapMax=0"]
-    if subprocess.run([*scope, "true"], capture_output=True).returncode == 0:
+    scope = noswap_scope()
+    if scope:
         os.execvpe(scope[0], [*scope, "--", *argv], {**os.environ, "LETHE_SCOPED": "1"})
 
 
@@ -515,7 +539,7 @@ class Session:
         if not (locked or cgroup_noswap()) and disk_swap():
             raise LetheError("Guest memory could leak into the on-disk swap; refusing to start.")
 
-        self.stage("integrity")
+        self._step("integrity")
         self.image = self._hold(iso)
         if not signed_by_tails(self.image, iso + ".sig", os.path.join(DATA, "tails-signing.key")):
             raise LetheError("The Tails image on disk was modified after it was verified. Download it again.")
@@ -530,7 +554,7 @@ class Session:
             raise LetheError(f"The image on disk was Tails {inside}, under the name of Tails {named}. "
                              "It has been discarded: start again to fetch the current release.")
 
-        self.stage("sandbox")
+        self._step("sandbox")
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))   # a crash must never write guest RAM to disk
         shutil.rmtree(RT, ignore_errors=True)
         os.makedirs(RT, mode=0o700)
@@ -614,11 +638,11 @@ class Session:
                        "-device", "ide-cd,drive=clip,bus=ide.2,id=clipdisc"]
             self.clipboard = True
 
-        self.stage("network")
+        self._step("network")
         net, vpn = self._network()
         os.set_inheritable(net.fileno(), True)
 
-        self.stage("boot")
+        self._step("boot")
         self.qmp, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         sealed = self._seal(qemu_bin, aa, nested, bwrap)
         qemu = [sealed.qemu if sealed else qemu_bin, "-name", "vm,process=lethe-qemu",
@@ -680,6 +704,9 @@ class Session:
             theirs.close()
             for fd in spare:
                 os.close(fd)
+        if self.why:                                            # called off while the VM was being launched
+            self.vm.kill()
+            raise Cancelled(self.why)
         self.started = time.time()
         with open(os.path.join(RT, "pid"), "w") as f:
             f.write(" ".join([str(self.vm.pid), *born(self.vm.pid)]))
@@ -693,9 +720,17 @@ class Session:
                     return vpn
                 self.vm.wait(5)
             if self.vm.poll() is not None:
+                if self.why:
+                    raise Cancelled(self.why)
                 err = self.vm.stderr.read().decode(errors="replace").strip().splitlines()
                 raise LetheError("The virtual machine failed to start" + (f": {err[-1]}" if err else "."))
         raise LetheError("The virtual machine did not come up in time.")
+
+    def _step(self, name):
+        """Move on to the next stage of the launch, unless it was called off meanwhile (see destroy)."""
+        if self.why:
+            raise Cancelled(self.why)
+        self.stage(name)
 
     def _hold(self, iso):
         """Open the Tails image and keep it as it is for the whole session. The file is the user's, so
@@ -826,6 +861,7 @@ class Session:
         return self.vm is not None and self.vm.poll() is None
 
     def destroy(self, why=None):
+        """End the VM now. Before it exists, this calls the launch off: start() stops at its next step."""
         self.why = self.why or why
         if self.alive():
             self.vm.kill()
@@ -902,7 +938,8 @@ def audit(cfg=None):
         ("Not yet", "Downloaded and verified the first time you start."), "warn")
     add("isolation", has_kvm(), "Isolation", ("Hardware", "Sealed virtual machine with no disk, inside a sandbox."),
         ("Software", "No hardware virtualisation: sealed, but slow."), "warn")
-    safe = memlock_ok(cfg["ram_mb"]) or cgroup_noswap() or not disk_swap() or bool(shutil.which("systemd-run"))
+    # The app runs itself in a never-swapped cgroup when it can (enter_noswap_scope): ask whether it could.
+    safe = memlock_ok(cfg["ram_mb"]) or cgroup_noswap() or not disk_swap() or noswap_scope() is not None
     add("memory", safe, "Memory", ("Locked", "Never swapped to disk. Overwritten with zeros when the session ends."),
         ("Exposed", "Session memory could be written to the swap file."))
     if cfg["vpn"]:
