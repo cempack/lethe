@@ -28,6 +28,13 @@ packages() {
     $SUDO apt-get install -y --no-install-recommends qemu-system-x86 passt bubblewrap gnupg curl ca-certificates \
       python3 python3-gi gir1.2-gtk-4.0 librsvg2-common libglib2.0-bin wireguard-tools iproute2 pkexec \
       || die "package install failed (Ubuntu 22.04 and older have no 'passt' package; 24.04+ is required)"
+    # Debian and Ubuntu keep QEMU's fast display (D-Bus) in a package that is only recommended,
+    # and which one depends on the release. Without it Lethe still works, over the slower VNC.
+    for extra in qemu-system-modules-opengl qemu-system-gui; do
+      displays=$(qemu-system-x86_64 -display help 2>/dev/null || true)
+      grep -qx dbus <<<"$displays" && break
+      $SUDO apt-get install -y --no-install-recommends "$extra" || true
+    done
   elif command -v dnf >/dev/null; then
     $SUDO dnf install -y qemu-system-x86-core qemu-device-display-virtio-vga qemu-device-display-virtio-gpu \
       qemu-device-display-virtio-gpu-pci qemu-ui-dbus passt bubblewrap gnupg2 curl python3 python3-gobject gtk4 glib2 \
@@ -45,8 +52,9 @@ uninstall() {
   say "Removing Lethe"
   command -v lethe >/dev/null && lethe stop >/dev/null 2>&1 || true
   systemctl --user disable --now lethe-update.timer 2>/dev/null || true
-  $SUDO systemctl disable --now lethe-net.socket lethe-vpn-net.socket lethe-vpn.service 2>/dev/null || true
+  $SUDO systemctl disable --now lethe-update.timer lethe-net.socket lethe-vpn-net.socket lethe-vpn.service 2>/dev/null || true
   $SUDO rm -rf "$LIB" /etc/lethe /usr/local/bin/lethe /usr/local/share/applications/lethe.desktop \
+    /etc/systemd/system/lethe-update.service /etc/systemd/system/lethe-update.timer \
     /usr/local/share/icons/hicolor/scalable/apps/lethe.svg /usr/local/share/icons/hicolor/256x256/apps/lethe.png \
     /etc/systemd/system/lethe-net.socket /etc/systemd/system/lethe-net@.service \
     /etc/systemd/system/lethe-vpn-net.socket /etc/systemd/system/lethe-vpn-net@.service \
@@ -250,10 +258,27 @@ EOF
   # image lives in and nothing else of your home, and cannot write anywhere else. Its runtime
   # folder is an empty one of its own: the real one holds the sockets of your desktop, through
   # which a program can ask for anything to be run outside this box.
-  install -d -m 0700 "${XDG_DATA_HOME:-$HOME/.local/share}/lethe"
-  IMAGES='%h/.local/share/lethe'
-  [[ -n ${XDG_DATA_HOME:-} ]] && IMAGES="$XDG_DATA_HOME/lethe"
-  $SUDO tee /etc/systemd/user/lethe-update.service >/dev/null <<EOF
+  IMAGES="${XDG_DATA_HOME:-$HOME/.local/share}/lethe"
+  install -d -m 0700 "$IMAGES"
+  # Your own service manager builds that box where it can. Where an unprivileged program may not
+  # remount anything (Ubuntu 24.04+), it cannot: systemd then refuses to start the unit, or leaves
+  # the box out without a word. There the system's manager runs the updater instead, as you.
+  if systemd-run --user --quiet --wait --collect -p ProtectHome=tmpfs -p "BindPaths=$IMAGES" \
+       -p PrivateDevices=yes true 2>/dev/null; then
+    UNITS=/etc/systemd/user STALE=/etc/systemd/system
+    FOLDERS='BindPaths=%h/.local/share/lethe'
+    [[ -n ${XDG_DATA_HOME:-} ]] && FOLDERS="BindPaths=$IMAGES"
+    FOLDERS+=$'\nTemporaryFileSystem=%t:mode=0700'
+    $SUDO systemctl disable --now lethe-update.timer 2>/dev/null || true
+  else
+    UNITS=/etc/systemd/system STALE=/etc/systemd/user
+    FOLDERS="User=$ME"$'\n'"BindPaths=$IMAGES"$'\nRuntimeDirectory=lethe-update\nRuntimeDirectoryMode=0700'
+    FOLDERS+=$'\nEnvironment=XDG_RUNTIME_DIR=%t/lethe-update'
+    [[ -n ${XDG_DATA_HOME:-} ]] && FOLDERS+=$'\n'"Environment=XDG_DATA_HOME=$XDG_DATA_HOME"
+    systemctl --user disable --now lethe-update.timer 2>/dev/null || true
+  fi
+  $SUDO rm -f "$STALE/lethe-update.service" "$STALE/lethe-update.timer"   # from an install made the other way
+  $SUDO tee "$UNITS/lethe-update.service" >/dev/null <<EOF
 [Unit]
 Description=Download and verify the latest Tails image
 Wants=network-online.target
@@ -264,11 +289,10 @@ Type=oneshot
 ExecStart=/usr/local/bin/lethe update
 Nice=10
 IOSchedulingClass=idle
+$FOLDERS
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
-BindPaths=$IMAGES
-TemporaryFileSystem=%t:mode=0700
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -280,7 +304,7 @@ LockPersonality=yes
 SystemCallArchitectures=native
 UMask=0077
 EOF
-  $SUDO tee /etc/systemd/user/lethe-update.timer >/dev/null <<'EOF'
+  $SUDO tee "$UNITS/lethe-update.timer" >/dev/null <<'EOF'
 [Unit]
 Description=Check for new Tails releases daily
 
@@ -292,7 +316,12 @@ RandomizedDelaySec=1h
 [Install]
 WantedBy=timers.target
 EOF
-  systemctl --user daemon-reload && systemctl --user enable --now lethe-update.timer || true
+  systemctl --user daemon-reload 2>/dev/null || true
+  if [[ $UNITS == /etc/systemd/user ]]; then
+    systemctl --user enable --now lethe-update.timer || true
+  else
+    $SUDO systemctl daemon-reload && $SUDO systemctl enable --now lethe-update.timer || true
+  fi
 else
   say "No systemd: skipping the firewalled relay, the VPN and the update timer"
 fi
