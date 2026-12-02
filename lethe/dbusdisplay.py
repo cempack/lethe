@@ -123,12 +123,21 @@ class Screen(threading.Thread):
 
     # ── what QEMU tells us ──────────────────────────────────────────────────
     def _method(self, _conn, _sender, _path, _iface, name, params, invocation):
+        # The descriptors a call carries are taken out of its message and closed here, whatever the
+        # call. Left in the message, they stay open as long as PyGObject keeps the message alive,
+        # which is for good: one leaked for every new picture of Tails' screen, until the process
+        # runs out of descriptors (1024 for an app launched from the desktop) and the window freezes.
+        fdlist = invocation.get_message().get_unix_fd_list()
+        fds = fdlist.steal_fds() if fdlist else []
         try:
             handler = getattr(self, "_on_" + name, None)
             if handler:
-                handler(params, invocation)
-        except (ValueError, OSError, struct.error) as e:
+                handler(params, fds)
+        except (ValueError, IndexError, OSError, struct.error) as e:
             self.failed = f"bad display message: {e}"
+        finally:
+            for fd in fds:
+                os.close(fd)
         invocation.return_value(None)
 
     def _check(self, w, h, stride, fmt):
@@ -146,19 +155,17 @@ class Screen(threading.Thread):
             self.frames += 1
         self.ready.set()
 
-    def _on_ScanoutMap(self, params, invocation):
+    def _on_ScanoutMap(self, params, fds):
         index, offset, w, h, stride, fmt = params.unpack()
         self._check(w, h, stride, fmt)
-        fds = invocation.get_message().get_unix_fd_list()
-        fd = fds.get(index)
-        try:
-            if offset % mmap.ALLOCATIONGRANULARITY or offset > (1 << 31):
-                raise ValueError("unaligned mapping")
-            if os.fstat(fd).st_size < offset + stride * h:       # reading past the end would kill us
-                raise ValueError("mapping larger than its memory")
-            mapped = mmap.mmap(fd, stride * h, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset)
-        finally:
-            os.close(fd)
+        if not 0 <= index < len(fds):
+            raise ValueError("no memory handed over")
+        fd = fds[index]                                          # closed by _method; the mapping keeps its own
+        if offset % mmap.ALLOCATIONGRANULARITY or offset > (1 << 31):
+            raise ValueError("unaligned mapping")
+        if os.fstat(fd).st_size < offset + stride * h:           # reading past the end would kill us
+            raise ValueError("mapping larger than its memory")
+        mapped = mmap.mmap(fd, stride * h, mmap.MAP_SHARED, mmap.PROT_READ, offset=offset)
         with self.lock:
             old = self.buffer
             self.width, self.height, self.stride, self.buffer = w, h, stride, mapped
@@ -166,13 +173,13 @@ class Screen(threading.Thread):
             old.close()
         self._publish(True, (0, 0, w, h))
 
-    def _on_UpdateMap(self, params, _invocation):
+    def _on_UpdateMap(self, params, _fds):
         x, y, w, h = params.unpack()
         if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > self.width or y + h > self.height:
             raise ValueError("update outside the screen")
         self._publish(False, (x, y, w, h))
 
-    def _on_Scanout(self, params, _invocation):
+    def _on_Scanout(self, params, _fds):
         w, h, stride, fmt = (params.get_child_value(i).unpack() for i in range(4))
         self._check(w, h, stride, fmt)
         data = params.get_child_value(4).get_data_as_bytes().get_data()
@@ -185,7 +192,7 @@ class Screen(threading.Thread):
             old.close()
         self._publish(True, (0, 0, w, h))
 
-    def _on_Update(self, params, _invocation):
+    def _on_Update(self, params, _fds):
         x, y, w, h, stride, fmt = (params.get_child_value(i).unpack() for i in range(6))
         if not isinstance(self.buffer, bytearray) or fmt not in BGRX:
             raise ValueError("update without a scanout")
@@ -200,7 +207,7 @@ class Screen(threading.Thread):
                 self.buffer[o:o + w * 4] = data[row * stride:row * stride + w * 4]
         self._publish(False, (x, y, w, h))
 
-    def _on_CursorDefine(self, params, _invocation):
+    def _on_CursorDefine(self, params, _fds):
         w, h, hx, hy = (params.get_child_value(i).unpack() for i in range(4))
         if not (0 < w <= 512 and 0 < h <= 512):
             raise ValueError("implausible pointer")
